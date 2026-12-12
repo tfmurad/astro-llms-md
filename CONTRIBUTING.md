@@ -187,7 +187,15 @@ astro-llms-md/
 
 ### Testing
 
-Currently, we test manually with sample Astro projects. To test:
+Run the automated build and test suite first:
+
+```bash
+npm test
+npm run typecheck
+```
+
+For changes that depend on Astro runtime behavior, also test with a sample
+Astro project:
 
 1. Create a test Astro project
 2. Link the integration locally

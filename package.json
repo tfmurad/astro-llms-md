@@ -1,6 +1,6 @@
 {
   "name": "astro-llms-md",
-  "version": "3.0.3",
+  "version": "3.0.4",
   "description": "Generate llms.txt, llms-full.txt, and individual markdown files from your Astro site with this Astro integration",
   "type": "module",
   "main": "./dist/index.js",
@@ -50,10 +50,10 @@
     "astro": "^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0"
   },
   "dependencies": {
-    "glob": "^13.0.6",
-    "minimatch": "^10.2.2",
-    "node-html-parser": "^9.0.1",
-    "turndown": "^7.2.4"
+    "node-html-parser": "^9.0.20",
+    "picomatch": "^4.0.7",
+    "tinyglobby": "^0.2.17",
+    "turndown": "^7.2.5"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -62,7 +62,8 @@
     "access": "public"
   },
   "devDependencies": {
-    "@types/node": "^26.2.0",
+    "@types/node": "^26.6.12",
+    "@types/picomatch": "^4.0.3",
     "@types/turndown": "^5.0.6",
     "typescript": "^7.0.2"
   }

@@ -1,11 +1,15 @@
-import { glob } from "glob";
-import { minimatch } from "minimatch";
+import picomatch from "picomatch";
+import { glob } from "tinyglobby";
 import { parse } from "node-html-parser";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import TurndownService from "turndown";
 import { fileURLToPath } from "url";
+
+export type TrailingSlashMode = "always" | "never" | "ignore";
+
+export type BuildFormat = "directory" | "file" | "preserve";
 
 /* ──────────────────────────────────────────────────────────────────────────────
    Types
@@ -15,6 +19,8 @@ export interface SiteConfig {
   base_url: string;
   base_path?: string;
   title: string;
+  trailing_slash?: TrailingSlashMode;
+  build_format?: BuildFormat;
 }
 
 export interface MetadataConfig {
@@ -51,6 +57,7 @@ export interface LlmsIntegrationOptions {
   exclude?: string[];
   excludeSelectors?: string[];
   include?: string[];
+  trailingSlash?: TrailingSlashMode;
   verbose?: boolean;
 }
 
@@ -66,6 +73,7 @@ export interface PageData {
 export interface GenerateOptions {
   config: ProjectConfig;
   distFolder: string;
+  rootDir?: string;
   verbose?: boolean;
 }
 
@@ -84,17 +92,26 @@ const DEFAULT_EXCLUDES = [
 ];
 
 // ─── Elements stripped from the content before conversion, always ──────────
-const ALWAYS_EXCLUDED_SELECTORS = [
+export const BUILT_IN_EXCLUDE_SELECTORS = [
   "script",
   "style",
   "noscript",
   "iframe",
   "svg",
   "[data-llms-ignore]",
-];
+] as const;
+
+export const DEFAULT_NOISE_SELECTORS = [
+  "nav",
+  "aside",
+  "footer",
+  "form",
+  "[aria-hidden='true']",
+  "[hidden]",
+] as const;
 
 // ─── URL path prefixes that are API / system routes ──────────────────────────
-const API_ROUTE_PREFIXES = ["/api/", "/_", "/cdn-cgi/"];
+const API_ROUTE_PREFIXES = ["/api", "/_", "/cdn-cgi"];
 
 // ─── Temporary server management ──────────────────────────────────────────────
 const TEMP_PORT = 14321;
@@ -105,7 +122,11 @@ const TEMP_HOST = "127.0.0.1";
    ───────────────────────────────────────────────────────────────────────────── */
 
 function isApiRoute(urlPath: string): boolean {
-  return API_ROUTE_PREFIXES.some((prefix) => urlPath.startsWith(prefix));
+  return API_ROUTE_PREFIXES.some(
+    (prefix) =>
+      urlPath === prefix ||
+      urlPath.startsWith(prefix === "/_" ? prefix : prefix + "/"),
+  );
 }
 
 // ─── Config ──────────────────────────────────────────────────────────────────
@@ -159,7 +180,7 @@ export function resolveDistFolder(buildOutputDir: string): string {
 }
 
 export function normalizePattern(baseDir: string, pattern: string): string {
-  const cleanPattern = pattern.replace(/^\/+/,"");
+  const cleanPattern = pattern.replace(/^\/+/, "");
   const fullPath = path.join(baseDir, cleanPattern);
 
   try {
@@ -205,8 +226,11 @@ export async function discoverHtmlFiles(
 }
 
 export function fileToUrlPath(filePath: string, clientDir: string): string {
-  const relativePath = filePath.replace(path.resolve(clientDir), "");
-  let urlPath = relativePath.replace(/\\/g, "/").replace(/^\//, "");
+  const relativePath = path.relative(
+    path.resolve(clientDir),
+    path.resolve(filePath),
+  );
+  let urlPath = relativePath.replace(/\\/g, "/");
 
   urlPath = urlPath.replace(/\.html$/, "");
 
@@ -350,7 +374,7 @@ export async function processHtml(
 
   if (contentElement) {
     const selectors = [
-      ...ALWAYS_EXCLUDED_SELECTORS,
+      ...BUILT_IN_EXCLUDE_SELECTORS,
       ...(llmsConfig?.exclude_selectors || []),
     ];
     contentElement
@@ -364,11 +388,6 @@ export async function processHtml(
     });
     addTableRule(turndownService);
     addBlockInLinkRule(turndownService);
-
-    turndownService.addRule("removeChrome", {
-      filter: ["nav", "footer", "header", "aside"],
-      replacement: () => "",
-    });
 
     content = turndownService.turndown(contentElement.innerHTML);
   }
@@ -430,19 +449,22 @@ export async function isServerRunning(url: string): Promise<boolean> {
  */
 export async function startTempServer(
   distFolder: string,
+  verbose = false,
 ): Promise<{ process: ReturnType<typeof spawn>; baseUrl: string } | null> {
   const entryPath = path.join(distFolder, "server", "entry.mjs");
 
   if (!fs.existsSync(entryPath)) {
-    console.log(
+    console.warn(
       "   ⚠️  No standalone server entry (dist/server/entry.mjs) found.",
     );
     return null;
   }
 
-  console.log(
-    `   Spawning built server on port ${TEMP_PORT} to render SSR pages...`,
-  );
+  if (verbose) {
+    console.log(
+      `   Spawning built server on port ${TEMP_PORT} to render SSR pages...`,
+    );
+  }
 
   const serverProcess = spawn(process.execPath, [entryPath], {
     env: {
@@ -450,7 +472,7 @@ export async function startTempServer(
       PORT: String(TEMP_PORT),
       HOST: TEMP_HOST,
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", verbose ? "inherit" : "ignore", "pipe"],
     detached: false,
   });
 
@@ -502,21 +524,22 @@ export async function startTempServer(
   });
 
   if (!ready) {
-    console.log("   ⚠️  Temp server did not become ready in time.");
+    console.warn("   ⚠️  Temp server did not become ready in time.");
     serverProcess.kill();
     return null;
   }
 
-  console.log(`   ✓ Temp server ready at ${tempBaseUrl}`);
+  if (verbose) console.log(`   ✓ Temp server ready at ${tempBaseUrl}`);
   return { process: serverProcess, baseUrl: tempBaseUrl };
 }
 
 export function stopTempServer(
   serverHandle: { process: ReturnType<typeof spawn> } | null,
+  verbose = false,
 ): void {
   if (serverHandle?.process) {
     serverHandle.process.kill();
-    console.log("   Stopped temporary server.\n");
+    if (verbose) console.log("   Stopped temporary server.\n");
   }
 }
 
@@ -540,8 +563,8 @@ export function routeMatchesPattern(
 
   return candidates.some(
     (candidate) =>
-      minimatch(candidate, cleanPattern) ||
-      minimatch(candidate, `${cleanPattern}/**`),
+      picomatch.isMatch(candidate, cleanPattern) ||
+      picomatch.isMatch(candidate, `${cleanPattern}/**`),
   );
 }
 
@@ -621,14 +644,59 @@ export function discoverSsrPageRoutes(
 
 // ─── Output generators ────────────────────────────────────────────────────────
 
-export function generateMarkdownFile(page: PageData, siteUrl: string): string {
-  const url = `${siteUrl}${page.urlPath}`.replace(/(?<=.)\/$/, "");
+function resolveTrailingSlash(
+  mode: TrailingSlashMode,
+  buildFormat: BuildFormat,
+): "always" | "never" {
+  if (mode === "always" || mode === "never") return mode;
+  return buildFormat === "file" ? "never" : "always";
+}
+
+function applyTrailingSlash(
+  url: string,
+  mode: TrailingSlashMode,
+  buildFormat: BuildFormat,
+): string {
+  if (resolveTrailingSlash(mode, buildFormat) === "always") {
+    return url.endsWith("/") ? url : url + "/";
+  }
+  return url.replace(/\/+$/, "");
+}
+
+function markdownPath(urlPath: string): string {
+  return urlPath === "/" ? "/index.md" : urlPath + ".md";
+}
+
+function joinSiteUrlAndPath(siteUrl: string, urlPath: string): string {
+  const normalizedPath = urlPath.startsWith("/") ? urlPath : "/" + urlPath;
+  return siteUrl.replace(/\/+$/, "") + normalizedPath;
+}
+
+function serializeYamlString(value: string): string {
+  return JSON.stringify(value).replace(
+    /[\u007f-\u009f\u2028\u2029\ufffe\uffff]/g,
+    (character) =>
+      `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+export function generateMarkdownFile(
+  page: PageData,
+  siteUrl: string,
+  trailingSlash: TrailingSlashMode = "never",
+  buildFormat: BuildFormat = "directory",
+): string {
+  const url = applyTrailingSlash(
+    joinSiteUrlAndPath(siteUrl, page.urlPath),
+    trailingSlash,
+    buildFormat,
+  );
 
   let md = "---\n";
-  md += `title: "${page.title.replace(/"/g, '\\"')}"\n`;
-  md += `url: "${url}"\n`;
+  md += `title: ${serializeYamlString(page.title)}\n`;
+  md += `url: ${serializeYamlString(url)}\n`;
   if (page.description) {
-    md += `description: "${page.description.replace(/"/g, '\\"')}"\n`;
+    md += `description: ${serializeYamlString(page.description)}\n`;
   }
   md += "---\n\n";
   md += page.content;
@@ -674,11 +742,12 @@ export function generateLlmsTxtContent(
     grouped[group].forEach((page) => {
       let linkUrl: string;
       if (generateIndividualMd) {
-        const mdPath =
-          page.urlPath === "/" ? "/home.md" : `${page.urlPath}.md`;
-        linkUrl = `${siteUrl}${mdPath}`.replace(/([^:])\/\//g, "$1/");
+        linkUrl = joinSiteUrlAndPath(siteUrl, markdownPath(page.urlPath));
       } else {
-        linkUrl = `${siteUrl}${page.urlPath}`.replace(/(?<=.)\/$/, "");
+        linkUrl = joinSiteUrlAndPath(siteUrl, page.urlPath).replace(
+          /(?<=.)\/$/,
+          "",
+        );
       }
       const linkText = page.title || page.urlPath;
 
@@ -699,12 +768,18 @@ export function generateLlmsFullTxtContent(
   pages: PageData[],
   siteUrl: string,
   siteName: string,
+  trailingSlash: TrailingSlashMode = "never",
+  buildFormat: BuildFormat = "directory",
 ): string {
   let content = `# ${siteName}\n\n`;
-  content += `URL: ${siteUrl}\n\n`;
+  content += `URL: ${applyTrailingSlash(siteUrl, trailingSlash, buildFormat)}\n\n`;
 
   pages.forEach((page, index) => {
-    const url = `${siteUrl}${page.urlPath}`.replace(/(?<=.)\/$/, "");
+    const url = applyTrailingSlash(
+      joinSiteUrlAndPath(siteUrl, page.urlPath),
+      trailingSlash,
+      buildFormat,
+    );
     content += `## ${page.title}\n\n`;
     content += `URL: ${url}\n\n`;
 
@@ -725,21 +800,26 @@ export function generateLlmsFullTxtContent(
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 export async function generateLlmsFiles(options: GenerateOptions): Promise<void> {
-  const { config, distFolder, verbose = false } = options;
+  const { config, distFolder, rootDir, verbose = false } = options;
   const llms = config.llms;
+  const log = (...messages: unknown[]) => {
+    if (verbose) console.log(...messages);
+  };
 
   if (!fs.existsSync(distFolder)) {
-    console.error("❌ dist/ folder does not exist. Run 'astro build' first.");
-    process.exit(1);
+    throw new Error("dist/ folder does not exist. Run 'astro build' first.");
   }
 
   // In SSR mode static assets live in dist/client/; in static mode in dist/
   const clientDir = getClientDir(distFolder);
   const isSSR = clientDir !== distFolder;
+  const projectRoot = rootDir
+    ? path.resolve(rootDir)
+    : path.dirname(distFolder);
 
   const targetDirs = [clientDir];
   const vercelStaticDir = path.join(
-    path.dirname(distFolder),
+    projectRoot,
     ".vercel",
     "output",
     "static",
@@ -748,21 +828,23 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
     targetDirs.push(vercelStaticDir);
   }
 
-  console.log(
+  log(
     `📂 Output mode: ${isSSR ? "SSR (dist/client)" : "Static (dist)"}`,
   );
   if (targetDirs.length > 1) {
-    console.log(
+    log(
       `📂 Target directories: ${targetDirs
         .map((d) => path.relative(path.dirname(distFolder), d))
         .join(", ")}`,
     );
   }
 
-  const siteUrl = config.site.base_url.replace(/\/$/, "");
+  const siteUrl = config.site.base_url.replace(/\/+$/, "");
   const basePath = (config.site.base_path || "/").replace(/\/$/, "") || "/";
   const siteName = config.site.title;
   const siteDescription = config.metadata?.meta_description || "";
+  const trailingSlash = config.site.trailing_slash ?? "ignore";
+  const buildFormat = config.site.build_format ?? "directory";
 
   // Helper to write to all target directories
   const writeToTargets = (relPath: string, content: string) => {
@@ -777,13 +859,13 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
   };
 
   // ── Step 1: Discover pre-rendered HTML files ────────────────────────────
-  console.log("\n🔍 Discovering pre-rendered HTML files...");
+  log("\n🔍 Discovering pre-rendered HTML files...");
   const htmlFiles = await discoverHtmlFiles(
     clientDir,
     llms.exclude,
     llms.include,
   );
-  console.log(`   Found ${htmlFiles.length} pre-rendered HTML files`);
+  log(`   Found ${htmlFiles.length} pre-rendered HTML files`);
 
   const pages: PageData[] = [];
   const seenPaths = new Set<string>();
@@ -793,7 +875,7 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
       const urlPath = fileToUrlPath(file, clientDir);
 
       if (isApiRoute(urlPath)) {
-        console.log(`   ⤷ Skipping API route: ${urlPath}`);
+        log(`   ⤷ Skipping API route: ${urlPath}`);
         continue;
       }
 
@@ -803,7 +885,7 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
       const pageData = await processHtmlFile(file, llms);
 
       if (!pageData.title) {
-        console.log(`   ⚠️  No title found for ${urlPath}, skipping`);
+        console.warn(`   ⚠️  No title found for ${urlPath}, skipping`);
         continue;
       }
 
@@ -813,7 +895,7 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
         source: "prerendered",
         ...pageData,
       });
-      console.log(`   ✓ [static] ${urlPath}: "${pageData.title}"`);
+      log(`   ✓ [static] ${urlPath}: "${pageData.title}"`);
     } catch (error) {
       console.error(
         `   ✗ Error processing ${file}: ${error instanceof Error ? error.message : String(error)}`,
@@ -823,7 +905,7 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
 
   // ── Step 2: Fetch SSR-only pages ───────────────────────────────────────
   if (isSSR) {
-    const srcPagesDir = path.join(path.dirname(distFolder), "src", "pages");
+    const srcPagesDir = path.join(projectRoot, "src", "pages");
     const ssrRoutes = discoverSsrPageRoutes(
       srcPagesDir,
       basePath,
@@ -833,9 +915,9 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
     const missingRoutes = ssrRoutes.filter((r) => !seenPaths.has(r));
 
     if (missingRoutes.length === 0) {
-      console.log("\n✓ All source routes already captured by static HTML.");
+      log("\n✓ All source routes already captured by static HTML.");
     } else {
-      console.log(
+      log(
         `\n🌐 Fetching ${missingRoutes.length} SSR-only route(s): ${missingRoutes.join(", ")}`,
       );
 
@@ -845,13 +927,13 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
 
       if (await isServerRunning(siteUrl)) {
         fetchBase = siteUrl;
-        console.log(`   Using running server at ${fetchBase}`);
+        log(`   Using running server at ${fetchBase}`);
       } else {
-        tempServerHandle = await startTempServer(distFolder);
+        tempServerHandle = await startTempServer(distFolder, verbose);
         if (tempServerHandle) {
           fetchBase = tempServerHandle.baseUrl;
         } else {
-          console.log(
+          console.warn(
             "   ⚠️  No server available. SSR pages will be skipped.\n" +
               "       Run 'yarn preview' before 'yarn generate-llms' to include them.",
           );
@@ -861,17 +943,19 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
       if (fetchBase) {
         for (const route of missingRoutes) {
           const url = `${fetchBase}${route}`;
-          process.stdout.write(`   ⤷ Fetching ${route} ... `);
+          if (verbose) process.stdout.write(`   ⤷ Fetching ${route} ... `);
 
           const pageData = await fetchAndProcessPage(url, llms);
 
           if (!pageData) {
-            console.log("❌ failed");
+            if (verbose) console.log("❌ failed");
+            else console.warn(`   ⚠️  Failed to fetch SSR route: ${route}`);
             continue;
           }
 
           if (!pageData.title) {
-            console.log("⚠️  no title, skipping");
+            if (verbose) console.log("⚠️  no title, skipping");
+            else console.warn(`   ⚠️  No title found for ${route}, skipping`);
             continue;
           }
 
@@ -882,11 +966,11 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
             source: "ssr",
             ...pageData,
           });
-          console.log(`✓ "${pageData.title}"`);
+          log(`✓ "${pageData.title}"`);
         }
       }
 
-      stopTempServer(tempServerHandle);
+      stopTempServer(tempServerHandle, verbose);
     }
   }
 
@@ -897,29 +981,31 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
     return a.urlPath.localeCompare(b.urlPath);
   });
 
-  console.log(`\n   ✅ Total pages processed: ${pages.length}\n`);
+  log(`\n   ✅ Total pages processed: ${pages.length}\n`);
 
   // ── Step 3: Generate individual .md files ──────────────────────────────
   if (llms.generate_individual_md) {
-    console.log("📝 Generating individual .md files...");
+    log("📝 Generating individual .md files...");
 
     for (const page of pages) {
-      // Home → home.md, everything else → <url-path>.md
-      const mdRelative =
-        page.urlPath === "/" ? "home" : page.urlPath.replace(/^\//, "");
-      const relPath = mdRelative + ".md";
+      const relPath = markdownPath(page.urlPath).replace(/^\//, "");
 
-      const mdContent = generateMarkdownFile(page, siteUrl);
+      const mdContent = generateMarkdownFile(
+        page,
+        siteUrl,
+        trailingSlash,
+        buildFormat,
+      );
       writeToTargets(relPath, mdContent);
-      console.log(`   ✓ ${relPath}`);
+      log(`   ✓ ${relPath}`);
     }
 
-    console.log(`   Created ${pages.length} .md files\n`);
+    log(`   Created ${pages.length} .md files\n`);
   }
 
   // ── Step 4: Generate llms.txt ──────────────────────────────────────────
   if (llms.generate_llms_txt) {
-    console.log("📋 Generating llms.txt...");
+    log("📋 Generating llms.txt...");
 
     const llmsTxtContent = generateLlmsTxtContent(
       pages,
@@ -929,41 +1015,43 @@ export async function generateLlmsFiles(options: GenerateOptions): Promise<void>
       !!llms.generate_individual_md,
     );
     writeToTargets("llms.txt", llmsTxtContent);
-    console.log(`   ✓ llms.txt\n`);
+    log(`   ✓ llms.txt\n`);
   }
 
   // ── Step 5: Generate llms-full.txt ────────────────────────────────────
   if (llms.generate_llms_full_txt) {
-    console.log("📚 Generating llms-full.txt...");
+    log("📚 Generating llms-full.txt...");
 
     const llmsFullContent = generateLlmsFullTxtContent(
       pages,
       siteUrl,
       siteName,
+      trailingSlash,
+      buildFormat,
     );
     writeToTargets("llms-full.txt", llmsFullContent);
-    console.log(`   ✓ llms-full.txt\n`);
+    log(`   ✓ llms-full.txt\n`);
   }
 
   // ── Summary ────────────────────────────────────────────────────────────
-  console.log("✅ LLMS generation complete!\n");
-  console.log("Summary:");
-  console.log(`  Pages processed : ${pages.length}`);
-  console.log(
+  log("✅ LLMS generation complete!\n");
+  log("Summary:");
+  log(`  Pages processed : ${pages.length}`);
+  log(
     `  Sources         : ${pages.filter((p) => p.source === "prerendered").length} static HTML, ${pages.filter((p) => p.source === "ssr").length} SSR-fetched`,
   );
   if (llms.generate_individual_md) {
-    console.log(
+    log(
       `  .md files       : ${pages.length} (in ${path.relative(distFolder, clientDir)}/)`,
     );
   }
   if (llms.generate_llms_txt) {
-    console.log(
+    log(
       `  llms.txt        : ${path.relative(distFolder, path.join(clientDir, "llms.txt"))}`,
     );
   }
   if (llms.generate_llms_full_txt) {
-    console.log(
+    log(
       `  llms-full.txt   : ${path.relative(distFolder, path.join(clientDir, "llms-full.txt"))}`,
     );
   }
@@ -979,6 +1067,8 @@ function mapOptionsToConfig(
   options: LlmsIntegrationOptions,
   astroSiteUrl: string,
   astroBasePath: string,
+  astroTrailingSlash: TrailingSlashMode | undefined,
+  astroBuildFormat: BuildFormat | undefined,
   projectConfig?: ProjectConfig,
 ): ProjectConfig {
   const projectLlms = projectConfig?.llms || {};
@@ -986,10 +1076,17 @@ function mapOptionsToConfig(
   return {
     site: {
       base_url:
-        options.siteUrl ?? projectConfig?.site.base_url ?? astroSiteUrl ?? "",
+        options.siteUrl ?? projectConfig?.site?.base_url ?? astroSiteUrl ?? "",
       base_path:
-        projectConfig?.site.base_path ?? astroBasePath ?? "/",
-      title: options.name ?? projectConfig?.site.title ?? "Site",
+        projectConfig?.site?.base_path ?? astroBasePath ?? "/",
+      title: options.name ?? projectConfig?.site?.title ?? "Site",
+      trailing_slash:
+        options.trailingSlash ??
+        projectConfig?.site?.trailing_slash ??
+        astroTrailingSlash ??
+        "ignore",
+      build_format:
+        astroBuildFormat ?? projectConfig?.site?.build_format ?? "directory",
     },
     metadata: {
       meta_description:
@@ -1018,6 +1115,9 @@ function mapOptionsToConfig(
 export default function llmsIntegration(options: LlmsIntegrationOptions = {}) {
   let astroSiteUrl = "";
   let astroBasePath = "/";
+  let astroRootDir = process.cwd();
+  let astroTrailingSlash: TrailingSlashMode | undefined;
+  let astroBuildFormat: BuildFormat | undefined;
 
   return {
     name: "astro-llms-md",
@@ -1028,15 +1128,19 @@ export default function llmsIntegration(options: LlmsIntegrationOptions = {}) {
       }: {
         config: {
           site?: URL | string;
+          root?: URL;
           base?: string;
-          trailingSlash?: string;
-          build?: { format?: string };
+          trailingSlash?: TrailingSlashMode;
+          build?: { format?: BuildFormat };
         };
         logger: { info: (message: string) => void };
       }) => {
         logger.info("Setting up astro-llms-md integration...");
         astroSiteUrl = config.site?.toString?.() || "";
+        astroRootDir = config.root ? fileURLToPath(config.root) : process.cwd();
         astroBasePath = config.base || "/";
+        astroTrailingSlash = config.trailingSlash;
+        astroBuildFormat = config.build?.format;
       },
 
       "astro:build:done": async ({
@@ -1056,7 +1160,7 @@ export default function llmsIntegration(options: LlmsIntegrationOptions = {}) {
           const distDir = resolveDistFolder(fileURLToPath(dir));
           const configPath =
             options.configPath ||
-            path.join(process.cwd(), "src", "config", "config.json");
+            path.join(astroRootDir, "src", "config", "config.json");
           const projectConfig = fs.existsSync(configPath)
             ? getConfig(configPath)
             : undefined;
@@ -1064,6 +1168,8 @@ export default function llmsIntegration(options: LlmsIntegrationOptions = {}) {
             options,
             astroSiteUrl,
             astroBasePath,
+            astroTrailingSlash,
+            astroBuildFormat,
             projectConfig,
           );
 
@@ -1077,6 +1183,7 @@ export default function llmsIntegration(options: LlmsIntegrationOptions = {}) {
           await generateLlmsFiles({
             config: mappedConfig,
             distFolder: distDir,
+            rootDir: astroRootDir,
             verbose: options.verbose || false,
           });
 

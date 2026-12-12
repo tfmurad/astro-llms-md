@@ -22,7 +22,6 @@ The `llms.txt` standard helps language models discover and understand your websi
 - ✅ **Smart detection** - Auto-detects Astro site URL from config
 - ✅ **SSR/server support** - Works with Astro `output: "server"` builds and SSR-only pages
 - ✅ **TypeScript support** - Full TypeScript type definitions
-- ✅ **Smart cleanup** - Removes disabled file types automatically
 
 ## Quick Start
 
@@ -60,12 +59,12 @@ The integration automatically runs after the build and generates all files in yo
 Configure the integration in `astro.config.mjs`:
 
 ```javascript
-import llms from "astro-llms-md";
+import llmsIntegration from "astro-llms-md";
 
 export default defineConfig({
   site: "https://your-site.com",
   integrations: [
-    llms({
+    llmsIntegration({
       siteUrl: "https://your-site.com",
       name: "My Site",
       description: "A great website",
@@ -98,14 +97,15 @@ All configuration is defined in `astro.config.mjs` via `llms({...})`. The integr
 | `titleSelector`        | string  | `"h1"`        | CSS selector for page title    |
 | `contentSelector`      | string  | `"main"`      | CSS selector for main content  |
 | `exclude`              | array   | see below     | File path patterns to exclude  |
+| `include`              | array   | `[]`          | File path patterns to include  |
 | `excludeSelectors`     | array   | `[]`          | CSS selectors to strip from content before HTML → MD conversion (see below) |
 | `trailingSlash`        | string  | inherits from Astro | `"always"`, `"never"`, or `"ignore"` — controls trailing slash on emitted page URLs (see below) |
-| `verbose`              | boolean | `false`       | Detailed output                |
+| `verbose`              | boolean | `false`       | Per-page progress and error stack traces |
 
 ### Default Excludes
 
 ```json
-["404", "404.html", "_astro", "**.xml", "**.txt", "node_modules"]
+["404", "404.html", "_astro", "**/*.xml", "**/*.txt", "node_modules"]
 ```
 
 ### SSR/server output
@@ -140,12 +140,15 @@ llms({
 
 #### Always stripped (non-overridable)
 
-Three selectors are always applied regardless of config:
+These selectors are always applied regardless of config:
 
-| Selector              | Why                                              |
-| --------------------- | ------------------------------------------------ |
-| `script`              | JS — never useful in markdown                    |
-| `style`               | CSS — same                                       |
+| Selector              | Why                                               |
+| --------------------- | ------------------------------------------------- |
+| `script`              | JS — never useful in markdown                     |
+| `style`               | CSS — same                                        |
+| `noscript`            | Browser fallback content                          |
+| `iframe`              | Embedded document rather than page content        |
+| `svg`                 | Vector markup rather than readable page content   |
 | `[data-llms-ignore]`  | Opt-in attribute for ad-hoc markup-side exclusion |
 
 The `[data-llms-ignore]` attribute is the lightweight escape hatch
